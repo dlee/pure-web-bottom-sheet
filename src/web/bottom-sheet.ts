@@ -75,6 +75,51 @@ export class BottomSheet extends HTMLElement {
     );
   }
 
+  /**
+   * Imperatively scroll the sheet to a specific snap index.
+   *
+   * Snap indices match the values reported by `snap-position-change`:
+   * - `0` is the collapsed (dismissed) position — only reachable when
+   *   `swipe-to-dismiss` is set, otherwise the call is a no-op.
+   * - `1..N` map to the slotted `[slot="snap"]` elements in bottom-to-top
+   *   order, so `1` is the lowest snap and higher values are more expanded.
+   * - Any index at or above the topmost snap collapses to `expandToFull()`.
+   *
+   * Uses smooth scrolling so the existing scroll-snap-driven animation
+   * carries the sheet to the destination.
+   */
+  expandToSnap(index: number) {
+    const snapSlot =
+      this.#shadow.querySelector<HTMLSlotElement>('slot[name="snap"]');
+    if (!snapSlot) return;
+
+    if (index <= 0) {
+      if (!this.hasAttribute("swipe-to-dismiss")) return;
+      this.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    const assignedSnapPoints = snapSlot.assignedElements().reverse();
+
+    if (index > assignedSnapPoints.length) {
+      this.expandToFull();
+      return;
+    }
+
+    const target = assignedSnapPoints[index - 1];
+    if (!(target instanceof HTMLElement)) return;
+    // Snap-align lives on the snap div's ::before at top: 1px
+    this.scrollTo({ top: target.offsetTop + 1, behavior: "smooth" });
+  }
+
+  /**
+   * Imperatively scroll the sheet to its fully-expanded snap (the topmost
+   * snap point, or the `.sheet` itself if no snap is marked `.top`).
+   */
+  expandToFull() {
+    this.scrollTo({ top: this.scrollHeight, behavior: "smooth" });
+  }
+
   #setupIntersectionObserver() {
     const snapSlot =
       this.#shadow.querySelector<HTMLSlotElement>('slot[name="snap"]');
