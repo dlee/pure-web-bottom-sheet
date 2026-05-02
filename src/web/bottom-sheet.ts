@@ -33,6 +33,7 @@ export class BottomSheet extends HTMLElement {
   };
   #shadow: ShadowRoot;
   #cleanupIntersectionObserver: (() => void) | null = null;
+  #cleanupDismissSwipePredict: (() => void) | null = null;
   #cleanupSheetSizeObserver: (() => void) | null = null;
   #cleanupNestedScrollResizeOptimization: (() => void) | null = null;
   #currentSnapState: {
@@ -68,6 +69,7 @@ export class BottomSheet extends HTMLElement {
 
   connectedCallback() {
     this.#setupIntersectionObserver();
+    this.#setupDismissSwipePredict();
 
     window.visualViewport?.addEventListener(
       "resize",
@@ -632,8 +634,95 @@ export class BottomSheet extends HTMLElement {
     }
   }
 
+  /**
+   * Set up `dismiss-swipe-predict` events. The event fires once per gesture
+   * as soon as we know the sheet will land at its dismiss position — a
+   * meaningful chunk of time *before* the dialog's `close` event, so
+   * consumers can begin transitions (e.g. fade out the underlying scrim,
+   * blur the active element) while the sheet is still animating.
+   *
+   * Native CSS scroll-snap event support (`scrollsnapchanging`) gives us
+   * the browser's own prediction of the next snap target. When the sheet
+   * is in `swipe-to-dismiss` mode and the predicted target is the
+   * shadow-DOM bottom-snap (the dismiss zone), we fire.
+   *
+   * For browsers that don't yet implement scroll-snap events (notably
+   * older iOS Safari and Firefox), fall back to a position threshold:
+   * once the sheet has been dragged below half of its lowest user-defined
+   * snap point, treat the gesture as committed to dismissing. This is a
+   * heuristic, not a guarantee — it can false-positive if the user drags
+   * past the threshold and pulls back up — but the real `close` event
+   * will only fire if the sheet actually reaches collapsed.
+   */
+  #setupDismissSwipePredict() {
+    let predicted = false;
+    const fire = () => {
+      if (predicted) return;
+      predicted = true;
+      this.dispatchEvent(
+        new CustomEvent("dismiss-swipe-predict", {
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    };
+    const reset = () => {
+      predicted = false;
+    };
+
+    if ("onscrollsnapchanging" in this) {
+      const handler = (event: Event) => {
+        if (!this.hasAttribute("swipe-to-dismiss")) return;
+        const target = (event as Event & { snapTargetBlock: Element | null })
+          .snapTargetBlock;
+        if (
+          target instanceof HTMLElement &&
+          target.dataset.snap === "bottom"
+        ) {
+          fire();
+        } else if (target) {
+          predicted = false;
+        }
+      };
+      this.addEventListener("scrollsnapchanging", handler);
+      this.addEventListener("scrollend", reset);
+      this.#cleanupDismissSwipePredict = () => {
+        this.removeEventListener("scrollsnapchanging", handler);
+        this.removeEventListener("scrollend", reset);
+        this.#cleanupDismissSwipePredict = null;
+      };
+      return;
+    }
+
+    // Position-threshold fallback
+    const handler = () => {
+      if (!this.hasAttribute("swipe-to-dismiss")) return;
+      const snapSlot =
+        this.#shadow.querySelector<HTMLSlotElement>('slot[name="snap"]');
+      const assigned = snapSlot?.assignedElements() ?? [];
+      // Reversed: index 0 = lowest snap (largest offsetTop, closest to dismiss)
+      const lowestSnap = assigned.at(-1);
+      if (!(lowestSnap instanceof HTMLElement)) return;
+      const lowestOffset = lowestSnap.offsetTop;
+      if (lowestOffset <= 0) return;
+      if (this.scrollTop < lowestOffset / 2) {
+        fire();
+      } else if (this.scrollTop >= lowestOffset) {
+        predicted = false;
+      }
+    };
+    this.addEventListener("scroll", handler);
+    this.addEventListener("scrollend", reset);
+    this.#cleanupDismissSwipePredict = () => {
+      this.removeEventListener("scroll", handler);
+      this.removeEventListener("scrollend", reset);
+      this.#cleanupDismissSwipePredict = null;
+    };
+  }
+
   disconnectedCallback() {
     this.#cleanupIntersectionObserver?.();
+    this.#cleanupDismissSwipePredict?.();
     window.visualViewport?.removeEventListener(
       "resize",
       this.#handleViewportResize,
@@ -692,4 +781,10 @@ export interface SnapPositionChangeEventDetail {
 
 export type BottomSheetEvents = {
   "snap-position-change": CustomEvent<SnapPositionChangeEventDetail>;
+  /**
+   * Fires once per gesture when the sheet's snap position is committed to
+   * the dismiss/collapsed state, ahead of the dialog's `close` event.
+   * Only dispatched when `swipe-to-dismiss` is set.
+   */
+  "dismiss-swipe-predict": CustomEvent<void>;
 };
