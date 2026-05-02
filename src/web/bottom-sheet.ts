@@ -467,21 +467,88 @@ export class BottomSheet extends HTMLElement {
     // in case the height change results in a different snap point being the closest
     // one to the sheet top.
     let previousBlockSize = 0;
+    let runningResizeAnim: Animation | null = null;
+    const sheet = this.#shadow.querySelector<HTMLElement>(".sheet");
+
     const resizeObserver = new ResizeObserver((e) => {
+      // While our own height animation is running we are mutating the
+      // .sheet's inline height every frame; the ResizeObserver re-fires
+      // for those mutations and would feed back into starting yet another
+      // animation, producing a 60Hz flutter. Ignore notifications during
+      // the animation; we resync `previousBlockSize` from the actual
+      // layout once it finishes.
+      if (runningResizeAnim) return;
+
       const blockSize = e.at(0)?.contentBoxSize.at(0)?.blockSize ?? 0;
-      if (!blockSize || blockSize === previousBlockSize) return;
+      // A zero block size means the sheet is currently not laid out
+      // (display: none, dialog closed, etc). Reset the baseline so the
+      // next non-zero observation is treated as a fresh initial mount —
+      // otherwise reopening the dialog would animate from the height we
+      // last saw before it was hidden, which the user reads as a flicker.
+      if (!blockSize) {
+        previousBlockSize = 0;
+        return;
+      }
+      if (blockSize === previousBlockSize) return;
+      const oldSize = previousBlockSize;
       previousBlockSize = blockSize;
+
+      // Smoothly animate height transitions when content height changes.
+      // Skip the very first observation (oldSize === 0) — that's the initial
+      // mount, not a content change. Skip when the user is actively
+      // scrolling or mouse-dragging, since combining user-driven layout
+      // with a height animation would fight the scroll-snap engine. And
+      // skip nested-scroll mode entirely: there `.sheet` height is driven
+      // by `animation-timeline: scroll()` and is a function of scrollTop,
+      // so every snap settles into a new height that the ResizeObserver
+      // would otherwise interpret as a content change — yielding a
+      // visible "jump back, then animate" after every snap.
+      if (
+        sheet &&
+        oldSize > 0 &&
+        !this.hasAttribute("nested-scroll") &&
+        !("scrolling" in this.dataset) &&
+        !("mouseDragging" in this.dataset) &&
+        typeof sheet.animate === "function"
+      ) {
+        runningResizeAnim = sheet.animate(
+          [{ height: `${oldSize}px` }, { height: `${blockSize}px` }],
+          {
+            duration: 200,
+            easing: "cubic-bezier(0.4, 0, 0.2, 1)",
+            fill: "backwards",
+          },
+        );
+        const cleanupAnim = () => {
+          runningResizeAnim = null;
+          // After our inline-height animation ends the .sheet snaps back
+          // to its intrinsic content height, which may differ from the
+          // value we saw when we kicked the animation off (content may
+          // have shifted again, or layout rounding bites). Resync from
+          // the actual offsetHeight so the next ResizeObserver tick has
+          // an accurate baseline.
+          if (sheet) previousBlockSize = sheet.offsetHeight;
+        };
+        runningResizeAnim.onfinish = cleanupAnim;
+        runningResizeAnim.oncancel = cleanupAnim;
+      }
+
       if (this.#currentSnapState) {
         this.#updateSnapPosition(this.#currentSnapState.snapTarget);
       }
     });
 
-    const sheet = this.#shadow.querySelector<HTMLElement>(".sheet");
     if (sheet) {
       resizeObserver.observe(sheet);
     }
 
     this.#cleanupSheetSizeObserver = () => {
+      runningResizeAnim?.cancel();
+      runningResizeAnim = null;
+      // Reset baseline so a re-attach observes the next mount as a fresh
+      // initial size (oldSize === 0 path) instead of animating from a
+      // stale value captured before teardown.
+      previousBlockSize = 0;
       resizeObserver.disconnect();
       this.#cleanupSheetSizeObserver = null;
     };
